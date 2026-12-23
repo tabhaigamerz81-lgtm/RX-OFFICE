@@ -103,6 +103,8 @@ ran and what did not.
 
 ## Deploying the web app
 
+A step-by-step Firebase guide written for phone use is in `docs/FIREBASE_SETUP.md`. The short version:
+
 1. Create a Firebase project and a Web app. Copy its config into the `VITE_FIREBASE_*` variables.
 2. In Authentication, enable the Email/Password provider.
 3. Deploy the rules and the hosting bundle: `npm run deploy` (requires `firebase login`).
@@ -126,6 +128,9 @@ Android settings: `minSdk` 29, `targetSdk` 36 (the current Google Play requireme
 by the Capacitor 9 dependencies). These live in `android/variables.gradle`.
 
 ## Remaining configuration before a public release
+
+`docs/RELEASE_READINESS.md` lists the findings from the release review, including blockers. `docs/RELEASE_SETUP.md`
+lists every GitHub secret and explains keystore creation.
 
 These items need decisions or credentials that the repository cannot supply:
 

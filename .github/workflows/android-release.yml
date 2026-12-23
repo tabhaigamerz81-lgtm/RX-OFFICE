@@ -1,10 +1,16 @@
 # Builds the signed Android release APK.
 # Every secret below is stored in GitHub Actions secrets. Nothing secret is written to the repository.
-#   ANDROID_KEYSTORE_BASE64      base64 of the release .jks/.keystore file
+# See docs/RELEASE_SETUP.md for how to create each value.
+#   ANDROID_KEYSTORE_BASE64      base64 (one line) of the release .keystore file
 #   ANDROID_KEYSTORE_PASSWORD    keystore password
 #   ANDROID_KEY_ALIAS            key alias inside the keystore
 #   ANDROID_KEY_PASSWORD         key password
-#   VITE_FIREBASE_*              web app config from Firebase console (values are not committed)
+#   VITE_FIREBASE_API_KEY        Firebase web app config (public values, kept out of git)
+#   VITE_FIREBASE_AUTH_DOMAIN
+#   VITE_FIREBASE_PROJECT_ID
+#   VITE_FIREBASE_APP_ID
+#   VITE_FIREBASE_STORAGE_BUCKET        optional (empty is allowed)
+#   VITE_FIREBASE_MESSAGING_SENDER_ID   optional (empty is allowed)
 name: Android release
 
 on:
@@ -45,6 +51,32 @@ jobs:
           distribution: temurin
           java-version: '21'
 
+      # Fails before any build if a required secret is empty. Only secret NAMES are printed, never values.
+      # Without this check, missing Firebase values would produce an app that shows the configuration screen.
+      - name: Check required secrets are set
+        env:
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=()
+          for name in VITE_FIREBASE_API_KEY VITE_FIREBASE_AUTH_DOMAIN VITE_FIREBASE_PROJECT_ID VITE_FIREBASE_APP_ID \
+                      ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then
+              missing+=("$name")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing GitHub secrets (names only): ${missing[*]}"
+            exit 1
+          fi
+          echo "All required secrets are set."
+
       - name: Install dependencies
         run: npm ci
 
@@ -59,11 +91,30 @@ jobs:
       - name: Sync Capacitor Android project
         run: npx cap sync android
 
+      # The Android build needs platform 37 (compileSdk). Runner images change, so install it only when absent.
+      - name: Ensure Android platform 37 is installed
+        run: |
+          : "${ANDROID_HOME:?ANDROID_HOME is not set on this runner}"
+          if [ ! -d "$ANDROID_HOME/platforms/android-37" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-37"
+          fi
+
       - name: Decode release keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
           echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
+
+      # Confirms the keystore opens with the password and contains the alias before Gradle starts.
+      - name: Verify keystore opens
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          keytool -list -keystore "$RUNNER_TEMP/release.keystore" -storepass:env ANDROID_KEYSTORE_PASSWORD > /dev/null
+          keytool -list -keystore "$RUNNER_TEMP/release.keystore" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" > /dev/null
+          echo "Keystore opens and the alias exists."
 
       - name: Build signed release APK
         working-directory: android
@@ -74,6 +125,15 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           VERSION_CODE: ${{ github.run_number }}
         run: ./gradlew assembleRelease --no-daemon
+
+      # An unsigned APK must never be published as a release.
+      - name: Confirm the APK is signed
+        run: |
+          apk=$(ls android/app/build/outputs/apk/release/*.apk | head -n 1)
+          echo "Built: $(basename "$apk")"
+          case "$apk" in
+            *unsigned*) echo "::error::Release APK is unsigned"; exit 1 ;;
+          esac
 
       - name: Remove release keystore
         if: always()
