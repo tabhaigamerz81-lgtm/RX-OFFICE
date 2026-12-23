@@ -7,6 +7,7 @@ import { RegisterSchema } from '@/types/schemas';
 import { authErrorMessage } from './authErrors';
 import { AuthLayout } from './AuthLayout';
 import { registerAccount } from './authService';
+import { useAuthStore } from './authStore';
 
 export function RegisterPage() {
   const [values, setValues] = useState({ name: '', email: '', password: '', confirmPassword: '' });
@@ -29,6 +30,8 @@ export function RegisterPage() {
     setSubmitting(true);
     try {
       await registerAccount({ name: parsed.data.name, email: parsed.data.email, password: parsed.data.password });
+      // The auth state listener fired before the display name was set, so refresh the stored user.
+      useAuthStore.getState().refreshUser();
     } catch (error) {
       logError('Account creation failed', error);
       setFormError(authErrorMessage(error));

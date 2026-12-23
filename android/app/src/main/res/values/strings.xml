@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">RX OFFICE</string>
+    <string name="title_activity_main">RX OFFICE</string>
+    <string name="package_name">com.rxoffice.app</string>
+    <string name="custom_url_scheme">com.rxoffice.app</string>
+</resources>
