@@ -1,0 +1,32 @@
+node_modules
+dist
+coverage
+test-results
+playwright-report
+
+# Secrets and local environment: never commit
+.env
+.env.local
+.env.*.local
+*.jks
+*.keystore
+*.p12
+service-account*.json
+
+# Firebase local state
+.firebase
+firebase-debug.log
+firestore-debug.log
+ui-debug.log
+database-debug.log
+*.log
+
+# Android build output and local SDK settings
+android/.gradle
+android/build
+android/app/build
+android/app/release
+android/local.properties
+android/.idea
+
+.DS_Store

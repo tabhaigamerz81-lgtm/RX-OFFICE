@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#2563eb" />
+    <meta name="description" content="RX OFFICE: personal productivity and office suite." />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/icon.svg" />
+    <title>RX OFFICE</title>
+    <!-- Applies the cached theme before first paint to avoid a flash. Real values sync from Settings. -->
+    <script>
+      (function () {
+        try {
+          var mode = localStorage.getItem('rx-office:theme-mode');
+          var dark = mode === 'dark' || ((!mode || mode === 'system') && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          if (dark) document.documentElement.classList.add('dark');
+          var accent = localStorage.getItem('rx-office:accent');
+          if (accent) document.documentElement.style.setProperty('--accent', accent);
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

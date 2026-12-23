@@ -1,0 +1,71 @@
+rules_version = '2';
+
+// RX OFFICE security rules.
+// Layout: users/{uid} (account document) and users/{uid}/{collection}/{docId} (user-owned records).
+// Everything else is denied.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function isKnownCollection(name) {
+      return name in [
+        'thoughts', 'notes', 'routines', 'routine_tasks', 'tables', 'documents',
+        'projects', 'progress', 'settings', 'user_profiles'
+      ];
+    }
+
+    // Shape check for every record: required base fields and their types.
+    function hasValidBaseShape(d) {
+      return d.keys().hasAll(['id', 'ownerId', 'createdAt', 'updatedAt', 'version', 'deletedAt'])
+        && d.id is string && d.id.size() > 0 && d.id.size() <= 128
+        && d.ownerId is string
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp
+        && d.version is int && d.version >= 1
+        && (d.deletedAt == null || d.deletedAt is timestamp);
+    }
+
+    // A record must belong to the caller and carry the document id it is stored under.
+    function isValidRecord(uid, docId, d) {
+      return hasValidBaseShape(d) && d.id == docId && d.ownerId == uid;
+    }
+
+    // Updates may not change ownership or creation time, and version must move forward.
+    function isValidUpdate(uid, docId, before, after) {
+      return isValidRecord(uid, docId, after)
+        && after.ownerId == before.ownerId
+        && after.createdAt == before.createdAt
+        && after.version > before.version;
+    }
+
+    match /users/{uid} {
+      allow read: if isOwner(uid);
+      allow create: if isOwner(uid) && isValidRecord(uid, uid, request.resource.data);
+      allow update: if isOwner(uid)
+        && isValidUpdate(uid, uid, resource.data, request.resource.data);
+      allow delete: if false;
+    }
+
+    match /users/{uid}/{collection}/{docId} {
+      allow read: if isOwner(uid) && isKnownCollection(collection);
+      allow create: if isOwner(uid) && isKnownCollection(collection)
+        && isValidRecord(uid, docId, request.resource.data);
+      allow update: if isOwner(uid) && isKnownCollection(collection)
+        && isValidUpdate(uid, docId, resource.data, request.resource.data);
+      // Deletes are soft (deletedAt is set), so hard deletes are never allowed.
+      allow delete: if false;
+    }
+
+    // Reject unknown top-level and deeper paths.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
