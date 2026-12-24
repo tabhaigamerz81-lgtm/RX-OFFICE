@@ -108,6 +108,17 @@ export interface OutboxEntry {
   lastError: string | null;
 }
 
+/**
+ * Per-collection pull position for incremental sync. Written in the same transaction as the
+ * records it covers, so a crash never leaves the cursor ahead of the data.
+ * cursorMs: newest server updatedAt (epoch ms) seen so far. lastSafetyMs: last lookback pass.
+ */
+export interface SyncCursorRecord {
+  collection: CollectionName;
+  cursorMs: number;
+  lastSafetyMs: number;
+}
+
 /** A local change that the server rejected because the server document had moved on. */
 export interface ConflictRecord {
   id: string;

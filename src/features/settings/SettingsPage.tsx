@@ -236,6 +236,7 @@ function SyncSection() {
   const [conflicts, setConflicts] = useState<ConflictRecord[]>([]);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
     const session = currentSession();
@@ -257,8 +258,14 @@ function SyncSection() {
     if (!session) return;
     setResolvingId(conflict.id);
     setError(null);
+    setNotice(null);
     try {
-      await session.engine.resolveConflict(conflict.id, resolution);
+      const outcome = await session.engine.resolveConflict(conflict.id, resolution);
+      if (outcome === 'newer-edit-kept') {
+        setNotice(
+          'You made a newer change on this device after this conflict. That change was kept and will sync. It may show as a new conflict.',
+        );
+      }
     } catch (caught) {
       logError('Could not resolve sync conflict', caught);
       setError('Could not resolve this conflict. Try again.');
@@ -331,6 +338,7 @@ function SyncSection() {
             ))}
           </ul>
         )}
+        {notice ? <Alert tone="info">{notice}</Alert> : null}
         {error ? <Alert>{error}</Alert> : null}
       </div>
     </Card>

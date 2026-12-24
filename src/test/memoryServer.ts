@@ -1,27 +1,62 @@
 import { pushInTransaction, SERVER_TIMESTAMP, type CloudDoc, type TxStore } from '@/lib/sync/pushCore';
-import type { RemoteDoc, RemoteStore } from '@/lib/sync/remote';
+import type { PullFilter, RemoteDoc, RemoteStore } from '@/lib/sync/remote';
 import type { CollectionName } from '@/types/records';
 
 interface StoredDoc extends CloudDoc {
   collection: CollectionName;
   id: string;
+  /** Server commit time in epoch ms. Queries filter on this, as Firestore filters on updatedAt. */
+  updatedAtMs: number;
 }
 
 const key = (collection: CollectionName, docId: string): string => `${collection}/${docId}`;
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
+function matches(ms: number, filter: PullFilter): boolean {
+  if (filter.kind === 'all') return true;
+  if (filter.kind === 'after') return ms > filter.ms;
+  return ms >= filter.ms;
+}
+
 /**
  * Test double for the cloud. It runs the same transactional push logic as the Firestore adapter
  * (pushInTransaction) against an in-memory map. It does NOT exercise Firestore itself: that needs
  * the emulator, which the sandbox cannot download. See tests/rules and TESTING_REPORT.md.
+ *
+ * Commits get a strictly increasing server time, like Firestore's commit timestamps, so incremental
+ * pulls can be tested. Tests can also simulate two failures seen in production:
+ * - a commit that becomes visible to queries late (holdNextCommit, then reveal);
+ * - a commit that succeeds on the server while the response is lost (failAfterCommitNext).
  */
 export class MemoryServer {
   private readonly docs = new Map<string, StoredDoc>();
+  /** Keys committed but not yet visible to pull queries. */
+  private readonly hidden = new Set<string>();
   private failuresLeft = 0;
+  private failAfterCommitLeft = 0;
+  private holdCommits = 0;
+  private lastCommitMs = 0;
 
-  /** Makes the next `count` requests fail as if the backend were unreachable. */
+  constructor(private readonly clock: () => number = () => Date.now()) {}
+
+  /** Makes the next `count` requests fail before reaching the server, as if it were unreachable. */
   failNext(count: number): void {
     this.failuresLeft = count;
+  }
+
+  /** The next `count` pushes are committed, but the client gets an error instead of the response. */
+  failAfterCommitNext(count: number): void {
+    this.failAfterCommitLeft = count;
+  }
+
+  /** The next commit is stored, but pull queries do not see it until reveal() is called. */
+  holdNextCommit(): void {
+    this.holdCommits += 1;
+  }
+
+  /** Makes a held document visible to pull queries. */
+  reveal(collection: CollectionName, docId: string): void {
+    this.hidden.delete(key(collection, docId));
   }
 
   get(collection: CollectionName, docId: string): CloudDoc | undefined {
@@ -29,21 +64,36 @@ export class MemoryServer {
     return stored ? { version: stored.version, data: clone(stored.data) } : undefined;
   }
 
+  /** Writes raw fields straight to the server, bypassing the device. Used to simulate bad data. */
+  inject(collection: CollectionName, docId: string, fields: Record<string, unknown>): void {
+    this.txStore().write(collection, docId, { ...fields, updatedAt: SERVER_TIMESTAMP });
+  }
+
   remote(): RemoteStore {
     return {
-      pullCollection: async (collection: CollectionName): Promise<RemoteDoc[]> => {
+      pullCollection: async (collection: CollectionName, filter: PullFilter): Promise<RemoteDoc[]> => {
         this.maybeFail();
         const rows: RemoteDoc[] = [];
-        for (const stored of this.docs.values()) {
-          if (stored.collection === collection) {
-            rows.push({ id: stored.id, version: stored.version, data: clone(stored.data) });
-          }
+        for (const [mapKey, stored] of this.docs) {
+          if (stored.collection !== collection || this.hidden.has(mapKey)) continue;
+          if (!matches(stored.updatedAtMs, filter)) continue;
+          rows.push({
+            id: stored.id,
+            version: stored.version,
+            updatedAtMs: stored.updatedAtMs,
+            data: clone(stored.data),
+          });
         }
         return rows;
       },
       push: async (input) => {
         this.maybeFail();
-        return pushInTransaction(this.txStore(), input);
+        const outcome = await pushInTransaction(this.txStore(), input);
+        if (this.failAfterCommitLeft > 0) {
+          this.failAfterCommitLeft -= 1;
+          throw Object.assign(new Error('response lost after commit'), { code: 'unavailable' });
+        }
+        return outcome;
       },
     };
   }
@@ -55,21 +105,35 @@ export class MemoryServer {
     }
   }
 
+  private nextCommitMs(): number {
+    this.lastCommitMs = Math.max(this.lastCommitMs + 1, this.clock());
+    return this.lastCommitMs;
+  }
+
   private txStore(): TxStore {
     return {
       read: async (collection, docId) => this.get(collection, docId) ?? null,
       write: (collection, docId, data) => {
-        const now = new Date().toISOString();
+        const ms = this.nextCommitMs();
+        const iso = new Date(ms).toISOString();
         const stored: Record<string, unknown> = {};
         for (const [field, value] of Object.entries(data)) {
-          stored[field] = value === SERVER_TIMESTAMP ? now : value;
+          stored[field] = value === SERVER_TIMESTAMP ? iso : value;
         }
-        this.docs.set(key(collection, docId), {
+        const mapKey = key(collection, docId);
+        this.docs.set(mapKey, {
           collection,
           id: docId,
           version: Number(stored.version),
+          updatedAtMs: ms,
           data: stored,
         });
+        if (this.holdCommits > 0) {
+          this.holdCommits -= 1;
+          this.hidden.add(mapKey);
+        } else {
+          this.hidden.delete(mapKey);
+        }
       },
     };
   }

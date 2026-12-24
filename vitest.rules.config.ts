@@ -1,7 +1,11 @@
+import { fileURLToPath, URL } from 'node:url';
 import { defineConfig } from 'vitest/config';
 
-// Firestore rules tests run against the Firestore emulator (see `npm run test:rules`).
+// Firestore rules and sync-query tests run against the Firestore emulator (see `npm run test:rules`).
 export default defineConfig({
+  resolve: {
+    alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) },
+  },
   test: {
     environment: 'node',
     include: ['tests/rules/**/*.test.ts'],

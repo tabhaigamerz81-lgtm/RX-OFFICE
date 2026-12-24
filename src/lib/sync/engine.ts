@@ -2,36 +2,51 @@ import type { RxOfficeDatabase } from '@/lib/db/database';
 import { tableFor } from '@/lib/db/database';
 import { outboxKey } from '@/lib/db/repository';
 import { logError } from '@/lib/logger';
-import { COLLECTIONS, type OutboxEntry } from '@/types/records';
+import { COLLECTIONS, type CollectionName, type OutboxEntry, type SyncCursorRecord } from '@/types/records';
 import { backoffDelayMs } from './backoff';
+import { nextCursorMs, planPull, SAFETY_INTERVAL_MS } from './cursor';
 import { fromCloudDoc } from './mapping';
-import { decidePull, type PushOutcome } from './pushCore';
+import { decidePull, type PushOutcome, sameLocalRecord } from './pushCore';
 import type { RemoteStore } from './remote';
 import { useSyncStatus } from './syncStatusStore';
 
 const REMOTE_TIMEOUT_MS = 20_000;
+
+/** What resolving a conflict did. 'newer-edit-kept' means a later local edit was kept and will sync. */
+export type ResolveOutcome = 'resolved' | 'newer-edit-kept' | 'already-resolved';
+
+/** Every conflict gets its own id, so a new conflict can never overwrite an earlier one for the same record. */
+const newConflictId = (key: string): string => `${key}#${crypto.randomUUID()}`;
 
 export interface SyncEngineOptions {
   db: RxOfficeDatabase;
   remote: RemoteStore;
   pollIntervalMs?: number;
   debounceMs?: number;
+  safetyIntervalMs?: number;
   random?: () => number;
   now?: () => Date;
 }
 
 /**
  * Pushes queued local changes to the cloud and pulls remote changes down.
- * Local writes never wait for this engine: it runs when online, on an interval, and after writes.
+ * Local writes never wait for this engine: it runs when online, on an interval while the app is
+ * visible, after writes, and when the device reconnects or the app becomes visible again.
+ * Pulls are incremental: each collection only fetches documents updated since its stored cursor.
  */
 export class SyncEngine {
   private readonly db: RxOfficeDatabase;
   private readonly remote: RemoteStore;
   private readonly pollIntervalMs: number;
   private readonly debounceMs: number;
+  private readonly safetyIntervalMs: number;
   private readonly random: () => number;
   private readonly now: () => Date;
   private running = false;
+  /** Set when sync is requested during a running cycle, so that request is not dropped. */
+  private rerunRequested = false;
+  /** Set on reconnect: the next pull re-reads the lookback window for every collection. */
+  private safetyRequested = false;
   private listening = false;
   private stopped = false;
   private pollTimer: ReturnType<typeof setInterval> | undefined;
@@ -42,18 +57,20 @@ export class SyncEngine {
     this.remote = options.remote;
     this.pollIntervalMs = options.pollIntervalMs ?? 30_000;
     this.debounceMs = options.debounceMs ?? 500;
+    this.safetyIntervalMs = options.safetyIntervalMs ?? SAFETY_INTERVAL_MS;
     this.random = options.random ?? Math.random;
     this.now = options.now ?? (() => new Date());
   }
 
-  /** Starts background sync: an immediate cycle, the online event, and a periodic poll. */
+  /** Starts background sync: an immediate cycle, the online event, and a poll while the app is visible. */
   start(): void {
     if (this.listening) return;
     this.listening = true;
     this.stopped = false;
     window.addEventListener('online', this.handleOnline);
     window.addEventListener('offline', this.handleOffline);
-    this.pollTimer = setInterval(() => void this.syncNow(), this.pollIntervalMs);
+    document.addEventListener('visibilitychange', this.handleVisibility);
+    if (document.visibilityState !== 'hidden') this.startPolling();
     void this.syncNow();
   }
 
@@ -63,8 +80,14 @@ export class SyncEngine {
     this.listening = false;
     window.removeEventListener('online', this.handleOnline);
     window.removeEventListener('offline', this.handleOffline);
-    clearInterval(this.pollTimer);
+    document.removeEventListener('visibilitychange', this.handleVisibility);
+    this.stopPolling();
     clearTimeout(this.debounceTimer);
+  }
+
+  /** True while the periodic poll is scheduled. It is paused while the app is hidden. */
+  get polling(): boolean {
+    return this.pollTimer !== undefined;
   }
 
   /** Call after a local write so the queue drains soon instead of waiting for the next poll. */
@@ -74,9 +97,16 @@ export class SyncEngine {
     this.debounceTimer = setTimeout(() => void this.syncNow(), this.debounceMs);
   }
 
-  /** One sync cycle: push due changes, then pull. Overlapping calls are ignored. */
+  /**
+   * One sync cycle: push due changes, then pull. A call made during a running cycle is not dropped:
+   * the cycle runs once more when the current one finishes.
+   */
   async syncNow(): Promise<void> {
-    if (this.stopped || this.running) return;
+    if (this.stopped) return;
+    if (this.running) {
+      this.rerunRequested = true;
+      return;
+    }
     if (!navigator.onLine) {
       useSyncStatus.getState().patch({ online: false });
       await this.refreshCounts();
@@ -97,50 +127,120 @@ export class SyncEngine {
       this.running = false;
       await this.refreshCounts();
       if (!this.stopped) useSyncStatus.getState().patch({ syncing: false });
+      if (this.rerunRequested && !this.stopped) {
+        this.rerunRequested = false;
+        void this.syncNow();
+      }
     }
   }
 
   /**
-   * Resolves a conflict. 'keep-server' discards the local change.
-   * 'keep-local' re-applies it on top of the current server version and pushes it.
+   * Resolves one conflict. Each conflict is resolved on its own, and its snapshots stay in the table as history.
+   * 'keep-server' discards the local version. 'keep-local' re-applies it on top of the server version and pushes it.
+   * A newer local edit is never replaced or dropped by resolving an older conflict. If one is queued, it is kept,
+   * syncs normally, and the result is 'newer-edit-kept'.
    */
-  async resolveConflict(id: string, resolution: 'keep-server' | 'keep-local'): Promise<void> {
-    const conflict = await this.db.conflicts.get(id);
-    if (!conflict || conflict.resolvedAt) return;
-    const table = tableFor(this.db, conflict.collection);
+  async resolveConflict(id: string, resolution: 'keep-server' | 'keep-local'): Promise<ResolveOutcome> {
+    const found = await this.db.conflicts.get(id);
+    if (!found || found.resolvedAt) return 'already-resolved';
+    const { collection, docId } = found;
+    const table = tableFor(this.db, collection);
+    const key = outboxKey(collection, docId);
     const at = this.now().toISOString();
-    await this.db.transaction('rw', [table, this.db.outbox, this.db.conflicts], async () => {
-      if (resolution === 'keep-server') {
-        await table.put(conflict.serverSnapshot);
-        await this.db.outbox.delete(id);
-      } else {
-        const base = conflict.serverSnapshot.version;
-        await table.put({ ...conflict.localSnapshot, serverVersion: base, version: base + 1, updatedAt: at });
-        await this.db.outbox.put({
-          key: id,
-          collection: conflict.collection,
-          docId: conflict.docId,
-          op: 'update',
-          enqueuedAt: at,
-          nextAttemptAt: at,
-          attempts: 0,
-          lastError: null,
-        });
-      }
-      await this.db.conflicts.update(id, { resolvedAt: at, resolution });
-    });
+
+    const outcome = await this.db.transaction(
+      'rw',
+      [table, this.db.outbox, this.db.conflicts, this.db.sync_cursors],
+      async (): Promise<ResolveOutcome> => {
+        // Read again inside the transaction, so two resolutions of the same conflict cannot both apply.
+        const conflict = await this.db.conflicts.get(id);
+        if (!conflict || conflict.resolvedAt) return 'already-resolved';
+
+        const local = await table.get(docId);
+        const queued = await this.db.outbox.get(key);
+        // The queued entry belongs to this conflict only while the record is exactly the conflicting version.
+        const newerEditQueued =
+          queued !== undefined && local !== undefined && !sameLocalRecord(local, conflict.localSnapshot);
+        if (newerEditQueued) {
+          await this.db.conflicts.update(id, { resolvedAt: at, resolution });
+          return 'newer-edit-kept';
+        }
+
+        if (resolution === 'keep-server') {
+          const server = conflict.serverSnapshot;
+          // Never replace a copy that already holds a newer server version with an older snapshot.
+          if (!local || local.serverVersion <= server.serverVersion) {
+            await table.put(server);
+            if (queued) await this.db.outbox.delete(key);
+            // The cursor may already be past this snapshot, so rewind it: the next pull re-reads it and anything newer.
+            await this.rewindCursor(collection, server.updatedAt);
+          }
+        } else {
+          const base = conflict.serverSnapshot.version;
+          await table.put({ ...conflict.localSnapshot, serverVersion: base, version: base + 1, updatedAt: at });
+          await this.db.outbox.put({
+            key,
+            collection,
+            docId,
+            op: 'update',
+            enqueuedAt: at,
+            nextAttemptAt: at,
+            attempts: 0,
+            lastError: null,
+          });
+        }
+        await this.db.conflicts.update(id, { resolvedAt: at, resolution });
+        return 'resolved';
+      },
+    );
     await this.refreshCounts();
     this.schedule();
+    return outcome;
+  }
+
+  /** Moves a collection's cursor back to just before `updatedAt`. It only ever moves backwards, so nothing is skipped. */
+  private async rewindCursor(collection: CollectionName, updatedAt: string): Promise<void> {
+    const cursor = await this.db.sync_cursors.get(collection);
+    if (!cursor) return; // No cursor yet: the next pull is a full read anyway.
+    const ms = Date.parse(updatedAt);
+    const rewindTo = Number.isFinite(ms) ? ms - 1 : 0;
+    if (cursor.cursorMs > rewindTo) await this.db.sync_cursors.put({ ...cursor, cursorMs: rewindTo });
   }
 
   private readonly handleOnline = (): void => {
     useSyncStatus.getState().patch({ online: true });
+    // Documents committed while offline may have become visible out of order, so re-read the lookback window.
+    this.safetyRequested = true;
     void this.syncNow();
   };
 
   private readonly handleOffline = (): void => {
     useSyncStatus.getState().patch({ online: false });
   };
+
+  /**
+   * Pauses the poll while the app is hidden, after one last cycle that pushes queued edits.
+   * Resumes the poll and catches up as soon as the app is visible again.
+   */
+  private readonly handleVisibility = (): void => {
+    if (this.stopped) return;
+    if (document.visibilityState === 'hidden') {
+      this.stopPolling();
+    } else {
+      this.startPolling();
+    }
+    void this.syncNow();
+  };
+
+  private startPolling(): void {
+    if (this.pollTimer !== undefined) return;
+    this.pollTimer = setInterval(() => void this.syncNow(), this.pollIntervalMs);
+  }
+
+  private stopPolling(): void {
+    clearInterval(this.pollTimer);
+    this.pollTimer = undefined;
+  }
 
   private async pushDue(): Promise<void> {
     const due = await this.db.outbox
@@ -174,8 +274,9 @@ export class SyncEngine {
 
     await this.db.transaction('rw', [table, this.db.conflicts, this.db.outbox], async () => {
       const current = await table.get(entry.docId);
-      // If the user edited the record while the push was in flight, keep the queue entry for that edit.
-      const unchangedSincePush = current !== undefined && current.version === local.version;
+      // The queue entry may be dropped only while the record is still exactly the version that was pushed.
+      // An edit made during the push keeps its entry, so it is pushed on the next cycle.
+      const unchangedSincePush = current !== undefined && sameLocalRecord(current, local);
 
       if (outcome.status === 'applied') {
         if (current) await table.put({ ...current, serverVersion: outcome.version });
@@ -183,13 +284,14 @@ export class SyncEngine {
         return;
       }
 
-      // Conflict: the server is newer. Keep the server version and surface the local change.
+      // Conflict: the server rejected exactly the version that was pushed. It is stored as its own row, so an
+      // earlier unresolved conflict on this record is kept too.
       const serverSnapshot = fromCloudDoc(entry.collection, entry.docId, outcome.server);
-      await this.db.conflicts.put({
-        id: entry.key,
+      await this.db.conflicts.add({
+        id: newConflictId(entry.key),
         collection: entry.collection,
         docId: entry.docId,
-        localSnapshot: current ?? local,
+        localSnapshot: local,
         serverSnapshot,
         detectedAt: this.now().toISOString(),
         resolvedAt: null,
@@ -210,11 +312,44 @@ export class SyncEngine {
     logError(`Push failed for ${entry.key} (attempt ${attempts}); retrying at ${nextAttemptAt}`, error);
   }
 
+  /**
+   * Incremental pull. Each collection fetches only documents updated since its cursor, and the
+   * cursor moves in the same transaction as the records. The first pull of a collection reads it in
+   * full. A safety pass (periodic, and after reconnecting) re-reads a lookback window behind the
+   * cursor. See cursor.ts for the reasoning.
+   */
   private async pullAll(): Promise<void> {
+    // Take the reconnect request now. A reconnect that arrives during this cycle sets the flag again for the next one.
+    const forceSafety = this.safetyRequested;
+    this.safetyRequested = false;
+    try {
+      await this.pullCollections(forceSafety);
+    } catch (error) {
+      if (forceSafety) this.safetyRequested = true;
+      throw error;
+    }
+  }
+
+  private async pullCollections(forceSafety: boolean): Promise<void> {
+    const nowMs = this.now().getTime();
     for (const collection of COLLECTIONS) {
-      const docs = await withTimeout(this.remote.pullCollection(collection), REMOTE_TIMEOUT_MS);
       const table = tableFor(this.db, collection);
-      await this.db.transaction('rw', [table, this.db.outbox], async () => {
+      const state = await this.db.sync_cursors.get(collection);
+      // A clock that moved backwards (negative elapsed time) also counts as due, so the safety pass cannot stall.
+      const elapsedMs = state ? nowMs - state.lastSafetyMs : Number.POSITIVE_INFINITY;
+      const safetyDue = forceSafety || elapsedMs < 0 || elapsedMs >= this.safetyIntervalMs;
+
+      const docs = await withTimeout(
+        this.remote.pullCollection(collection, planPull(state, safetyDue)),
+        REMOTE_TIMEOUT_MS,
+      );
+      const cursor: SyncCursorRecord = {
+        collection,
+        cursorMs: nextCursorMs(state?.cursorMs ?? 0, docs),
+        lastSafetyMs: safetyDue ? nowMs : (state?.lastSafetyMs ?? nowMs),
+      };
+
+      await this.db.transaction('rw', [table, this.db.outbox, this.db.sync_cursors], async () => {
         for (const doc of docs) {
           const local = await table.get(doc.id);
           const hasPending = (await this.db.outbox.get(outboxKey(collection, doc.id))) !== undefined;
@@ -222,9 +357,11 @@ export class SyncEngine {
           try {
             await table.put(fromCloudDoc(collection, doc.id, doc));
           } catch (error) {
+            // A malformed document is logged and skipped. The cursor still moves past it, so it is not re-read every cycle.
             logError(`Skipped malformed server document ${collection}/${doc.id}`, error);
           }
         }
+        await this.db.sync_cursors.put(cursor);
       });
     }
   }

@@ -11,6 +11,7 @@ import type {
   RoutineRecord,
   RoutineTaskRecord,
   SettingsRecord,
+  SyncCursorRecord,
   ThoughtRecord,
   UserProfileRecord,
 } from '@/types/records';
@@ -34,6 +35,7 @@ export class RxOfficeDatabase extends Dexie {
   declare user_profiles: Table<UserProfileRecord, string>;
   declare outbox: Table<OutboxEntry, string>;
   declare conflicts: Table<ConflictRecord, string>;
+  declare sync_cursors: Table<SyncCursorRecord, string>;
 
   constructor(
     readonly uid: string,
@@ -53,6 +55,10 @@ export class RxOfficeDatabase extends Dexie {
       user_profiles: 'id, updatedAt',
       outbox: 'key, nextAttemptAt, enqueuedAt',
       conflicts: 'id, detectedAt',
+    });
+    // Version 2 adds the incremental-sync cursors. Existing databases upgrade in place; no data changes.
+    this.version(2).stores({
+      sync_cursors: 'collection',
     });
   }
 }

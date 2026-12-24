@@ -15,15 +15,18 @@ data sits under `users/{uid}`, and Firestore security rules limit every read and
 
 Every screen reads and writes a local Dexie (IndexedDB) database named `rx-office:{uid}`, so the app works
 offline. Each write also goes into a persistent outbox table in the same transaction. A sync engine pushes
-the outbox when the device is online, pulls remote changes on a 30-second poll and on reconnect, and retries
-failures with exponential backoff (2 s base, 5 min cap, equal jitter).
+the outbox when the device is online, and retries failures with exponential backoff (2 s base, 5 min cap, equal
+jitter).
 
-Conflicts use a version check. Each record has a local `version` that rises on every edit, and the server
-copy holds the version the device last saw. A push runs inside a Firestore transaction. If the server version
-has moved on, the server copy is kept, the local change is stored in a conflict list, and the user chooses
-"Keep server version" or "Keep my version" in Settings. Deletes are soft (`deletedAt`), so they sync like any
-other edit. The spec asked for version and `updatedAt` comparison. This build uses `version` alone, because
-device clocks skew and `updatedAt` cannot order edits made on different devices reliably.
+Pulls are incremental. Each collection keeps a cursor (the newest server `updatedAt` it has applied, stored in
+the `sync_cursors` table). A normal pull asks Firestore only for documents updated after that cursor. The first
+sync of a collection reads it in full. Every 10 minutes, and after reconnecting, a safety pass re-reads a
+5-minute window behind the cursor, which catches documents that became visible after newer ones. The engine polls
+every 30 seconds only while the app is visible: when the app is hidden it sends queued edits once and stops
+polling. Pulls use server-only reads, so a cached result can never move the cursor past documents it did not
+return. See `docs/RELEASE_READINESS.md` (S1) for the reasoning and the remaining limits.
+
+Conflicts use a version check. Each record has a local `version` that rises on every edit, and the server copy holds the version the device last saw. A push runs inside a Firestore transaction. If the server version has moved on, the version the server rejected is stored as its own conflict row, and the user chooses "Keep server version" or "Keep my version" in Settings. Each conflict is resolved on its own, and resolved conflicts stay in the table as history. Resolving an older conflict never drops a newer edit on the device: that edit stays queued and syncs normally. Deletes are soft (`deletedAt`), so they sync like any other edit. The spec asked for version and `updatedAt` comparison. The server check uses `version` alone, because device clocks skew and `updatedAt` cannot order edits made on different devices reliably. On the device, a queued edit counts as the version that was pushed only when its content matches too.
 
 Zod validates every form and every record before it is stored. Zustand holds session and sync status.
 
@@ -90,16 +93,19 @@ npm run dev:emulator            # uses .env.emulator (demo values only)
 ## Testing
 
 Unit tests cover the Dexie repository, the sync engine (two simulated devices, conflicts, keep-server and
-keep-local resolutions, soft deletes, retry and backoff), the schemas, auth error mapping, route guards,
-the dashboard and the login page.
+keep-local resolutions, soft deletes, retry and backoff), incremental sync (cursors, first full read, safety
+pass, reconnect, pending edits, a late-visible document, a lost response, malformed data, visibility-gated
+polling, and calls or reconnects made during a running cycle), the schemas, auth error mapping, route guards, the dashboard
+and the login page. Conflict tests (`src/lib/sync/conflicts.test.ts`) cover two conflicts on one note, a newer queued edit kept during resolution, repeated and offline resolutions, an app restart with unresolved conflicts, and an edit made while a push is in flight.
 
 The E2E suite runs each flow in a real Chrome browser against the Auth emulator: register, sign out and back
 in, wrong password, forgot and reset password, protected routes, 404, module placeholders, theme and accent
 persistence, profile save, offline banner, and the desktop and mobile navigation.
 
 Sync is tested against an in-memory server that runs the same transaction logic as the Firestore adapter.
-The rules tests need the Firestore emulator, which needs JDK 25 or newer. See `TESTING_REPORT.md` for what
-ran and what did not.
+The rules tests and the incremental-query test in `tests/rules/incrementalSync.test.ts` need the Firestore
+emulator, which needs JDK 25 or newer (`npm run test:rules`). See `TESTING_REPORT.md` for what ran and what
+did not.
 
 ## Deploying the web app
 
@@ -150,5 +156,5 @@ These items need decisions or credentials that the repository cannot supply:
   form.
 - **Emulator tooling.** `npm run test:rules` needs JDK 25 or newer and the Firestore emulator jar. Those download
   from Google hosts that may be blocked on some networks.
-- **Bundle size.** The main JavaScript chunk is about 1.15 MB (350 kB gzipped). Code-split the routes before
+- **Bundle size.** The main JavaScript chunk is about 1.16 MB (353 kB gzipped). Code-split the routes before
   release.

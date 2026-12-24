@@ -9,7 +9,11 @@ Android application ID, the GitHub Actions release workflow and the keystore pro
   did not change any web source.
 - **The Android APK has not been built.** This sandbox has no Android SDK, and it cannot reach the Gradle download
   host. The release workflow has never run, because the repository has no GitHub remote yet.
-- **Not ready for public users.** Three blockers are listed below. The most urgent is the sync read cost.
+- **Sync read cost (B1) is fixed in code.** Pulls are now incremental, with per-collection cursors. The change is
+  covered by unit tests and the E2E suite. It has not yet run against Firestore (see B3 and S1).
+- **Conflict data loss (K1, K2) is fixed in code.** Several conflicts on one record are kept, and resolving an older
+  conflict never drops a newer local edit. Covered by unit tests. Not yet tried on real devices.
+- **Not ready for public users.** Two blockers remain: account deletion (B2) and the unverified Firestore behaviour (B3).
 - This review made small, safe fixes (manifest backup, workflow guards). Everything else is documented here for a
   decision.
 
@@ -17,7 +21,7 @@ Android application ID, the GitHub Actions release workflow and the keystore pro
 
 | # | Blocker | Why it blocks release | Decision needed |
 | --- | --- | --- | --- |
-| B1 | **Sync reads every record every 30 seconds** (see S1) | Each open app reads all of the user's documents on every poll. This can use up the free Firestore quota within hours and costs money on the paid plan. | Approve an incremental-sync change (with tests), or accept the cost for a small test group |
+| B1 | **Sync reads every record every 30 seconds** (see S1). **Fixed in code.** | Before the fix, each open app read all of the user's documents on every poll, which could use up the free Firestore quota within hours. Now pulls only fetch changed documents. | Confirm the read counts on the Firebase usage page after a day of use, alongside the emulator test (B3) |
 | B2 | **No in-app account deletion** (see A1) | Google Play requires in-app account deletion, plus a web link, for apps that allow account creation. This blocks Play publication, not a sideloaded APK. | Add deletion now, or publish APK-only until it exists |
 | B3 | **Firestore rules and sync have never run against Firestore** (see R1) | The rules tests and any sync against real Firestore are unexecuted. | Run `npm run test:rules` on a JDK 25+ machine, and run the Rules Playground checks in `FIREBASE_SETUP.md` |
 
@@ -26,9 +30,11 @@ Android application ID, the GitHub Actions release workflow and the keystore pro
 | Area | Result | How it was checked |
 | --- | --- | --- |
 | Repository | Clean at `dc983bd`. No GitHub remote. | `git status`, `git remote -v` |
-| Unit tests | 32 passed | `npx vitest run` (earlier run, source unchanged since) |
-| E2E tests | 24 of 24 passed | `npm run test:e2e` (earlier run, source unchanged since) |
-| Typecheck and production build | Passed | `npm run typecheck`, `npm run build` |
+| Unit tests | 56 passed, no expected failures (10 files; 32 before the sync work) | `npx vitest run`, three runs in a row with identical results |
+| E2E tests | 24 of 24 passed (after the conflict fixes) | `npm run test:e2e` |
+| Typecheck and production build | Passed (after the conflict fixes) | `npm run typecheck`, `npm run build`. Main chunk 1,160.04 kB (352.95 kB gzipped) |
+| Sync fix, mutation checks | Each removed behaviour makes its own test fail: the lost-response check, the rerun request, the safety pass, the reconnect flag kept through a running cycle, the newer-edit guard, the stored rejected version, and the no-regress guard. Two defensive checks are not caught (see TESTING_REPORT.md) | `vitest run` with each behaviour removed in turn; the files were restored and compared |
+| Incremental sync, Firestore emulator | **Written, not executed.** | `tests/rules/incrementalSync.test.ts`, run by `npm run test:rules`. Blocked here: JDK 21 installed, JDK 25+ required, emulator jar blocked |
 | Firestore rules | **Not executed.** Read and reviewed by hand. | `tests/rules/firestore.rules.test.ts` cannot run here (JDK 21 installed, JDK 25+ required, emulator jar blocked) |
 | Application ID | Consistent in four places, still a placeholder | Grep of `capacitor.config.ts`, `android/app/build.gradle`, `strings.xml`, `MainActivity.java` |
 | Gradle scripts | Parse without errors. Not executed. | Groovy parser applied to `build.gradle`, `variables.gradle`, `app/build.gradle` |
@@ -62,8 +68,8 @@ denies everything else.
 
 ## Sync read cost
 
-**S1 (High, blocker B1).** `pullAll()` in `src/lib/sync/engine.ts` calls `getDocs` on all ten collections
-on every sync cycle. Cycles run every 30 seconds (`pollIntervalMs`), after each push, and on reconnect. Soft-deleted
+**S1 (High, blocker B1). Fixed in code; not yet verified against Firestore.** Before the fix, `pullAll()` in
+`src/lib/sync/engine.ts` called `getDocs` on all ten collections on every sync cycle. Cycles run every 30 seconds (`pollIntervalMs`), after each push, and on reconnect. Soft-deleted
 documents stay in the collections, so the total grows over time.
 
 Rough estimate, using these assumptions: 100 records per user, the app left open all day on one device:
@@ -74,15 +80,109 @@ Rough estimate, using these assumptions: 100 records per user, the app left open
 - Beyond the free quota, Google Cloud's [Firestore pricing](https://cloud.google.com/firestore/pricing?hl=sk) lists
   reads at $0.03 per 100,000 documents, which works out to about $2 a month per device under these assumptions.
 
-**Options, not yet implemented:**
+The options were: incremental pulls, a longer poll interval, or both. Both were chosen. The details follow.
 
-1. Incremental pulls. Keep a per-collection cursor (the last server `updatedAt` seen) and query only newer
-   documents. A single-field range query on `updatedAt` needs no composite index. This needs code and tests,
-   including tests against the Firestore emulator.
-2. Lengthen the poll interval (for example to five minutes) and poll only while the app is visible.
-3. Both.
+### Sync cost fix
 
-This was not changed in this review. It changes sync behaviour, and I cannot test it against Firestore here.
+What changed:
+
+- `src/lib/sync/engine.ts`: each collection pulls incrementally, and its cursor moves in the same IndexedDB
+  transaction as the records it covers. The poll runs only while the app is visible. Hiding the app sends queued
+  edits once and stops the poll. A call made during a running cycle runs once more when the cycle finishes. A
+  reconnect forces a safety pass.
+- `src/lib/sync/engine.ts` (conflicts): each rejected version gets its own row with a unique id, and rows are never
+  overwritten. `resolveConflict` runs in one transaction, keeps a newer queued edit, never writes an older server
+  snapshot over a newer server version, and returns an outcome.
+- `src/lib/sync/pushCore.ts`: `sameLocalRecord` decides whether a record is still the version that was pushed, by
+  content and local version.
+- `src/features/settings/SettingsPage.tsx`: shows a notice when a newer edit was kept.
+- `src/lib/sync/conflicts.test.ts` (new): the conflict regression tests.
+- `src/lib/sync/cursor.ts` (new): the pull query for each collection, and the two constants: `SAFETY_INTERVAL_MS`
+  (10 minutes) and `SAFETY_LOOKBACK_MS` (5 minutes).
+- `src/lib/sync/firestoreRemote.ts`: a range query on `updatedAt` with `orderBy('updatedAt')`, read with
+  `getDocsFromServer`.
+- `src/lib/sync/pushCore.ts`: a retry whose earlier attempt had already committed (the server holds the same
+  content) is treated as applied, not as a conflict with the device's own write.
+- `src/lib/db/database.ts`: schema version 2 adds the `sync_cursors` table. Version 1 is unchanged, so existing
+  local databases upgrade in place with no data changes.
+- `src/types/records.ts`, `src/lib/sync/remote.ts`: `SyncCursorRecord`, `PullFilter`, and `RemoteDoc.updatedAtMs`.
+- `src/test/memoryServer.ts`: server commit times, filtered pulls, and test hooks for late visibility and lost
+  responses.
+- Tests: `src/lib/sync/incremental.test.ts` (15 tests), `src/lib/sync/conflicts.test.ts` (9 tests, conflicts) and
+  `tests/rules/incrementalSync.test.ts` (emulator).
+
+Design decisions:
+
+- **Only server `updatedAt` is used for cursors.** Device clocks are never used. Every write sets `updatedAt` with
+  a server timestamp, and the rules require it to be a timestamp, so every synced document can be found by a
+  range query.
+- **Safety pass.** Two documents can commit in one order and become visible in the other. A cursor that only moves
+  forward would then skip the later-visible one. The 5-minute lookback covers a visibility delay up to that length.
+  A test shows the normal poll missing such a document and the safety pass finding it.
+- **Server-only reads.** With the default cache, a read while offline can return an incomplete result. The cursor
+  would then move past documents that were never returned.
+- **Conflicts store what the server rejected, one row each.** A rejected version is stored as its own conflict row,
+  with a unique id, and rows are never overwritten. Resolved rows stay as history. A pull never overwrites a pending
+  local edit, and the conflict still surfaces on the next push (tested).
+- **Resolving an older conflict never drops a newer edit.** If the device holds a queued edit that differs from the
+  conflicting version, keep-server and keep-local both keep that edit and its queue entry. The older conflict is marked
+  resolved, and the newer edit syncs normally. Settings shows a notice when this happens.
+- **Keep-server never overwrites a newer server version.** A copy that already holds a newer server version is kept
+  as it is. When a snapshot is written, the cursor is rewound to just before its `updatedAt`, so the next pull re-reads
+  it. The cursor only moves backwards, so this can cause re-reads but never skips a document.
+- **Keep-local uses the conflict's server version as its base.** If the server has moved on since, the push conflicts
+  again, and the server version is kept in the new conflict row. This is safe, but the user may need to resolve twice.
+
+Estimated reads, using the same assumptions as the S1 estimate (100 records, app open all day, about 50 edits a day
+on one device):
+
+- Before: 12,000 reads per hour, about 288,000 per day.
+- Now: the first sync reads 100 documents. Each edit is read once more when it comes back to its own device, and
+  once on each other device. Each 10-minute safety pass re-reads the 5-minute window, which always includes the
+  newest document, so about 144 passes a day add a few hundred reads. Expect a few hundred reads per day in total.
+  This is an estimate, not a measurement.
+
+Verified in this sandbox:
+
+- Typecheck passes. Unit tests: 56 passed, identical in three runs in a row. E2E: 24 of 24 passed after the conflict
+  fixes. The production build passes (main chunk 1,160.04 kB, 352.95 kB gzipped).
+- Audit fixes: keep-server no longer overwrites a newer server version (R1), and a device clock that moves backwards
+  now runs the safety pass (R2). Both have tests that failed before the fix and pass after it.
+- Conflict fixes (K1, K2): see Design decisions. Their tests failed before the fix and pass after it.
+- Mutation checks: with the lost-response check, the rerun request, or the safety pass removed in turn, the matching
+  unit test fails. With the conflict guards removed in turn, the matching conflict test fails. Two defensive checks are
+  not caught (the version-only identity and the cursor rewind). The files were restored.
+
+Not verified here:
+
+- The Firestore emulator test (`tests/rules/incrementalSync.test.ts`) has not run. It needs JDK 25+ and the emulator
+  jar. Run `npm run test:rules` on a suitable machine.
+- Real Firestore behaviour: range queries, server-only reads, and the read counts in the console. Check the Firebase
+  usage page after a day of use.
+- Whether a query that returns no documents is billed. Each poll still sends ten queries, one per collection. Check
+  the Firestore pricing page before relying on quiet polls being free.
+- Conflict resolution on real devices: two phones, offline edits, and app restarts. The unit tests simulate each device
+  with its own local database and one shared in-memory server.
+- Visibility handling in the Android and iOS WebViews. The unit tests simulate `visibilityState`.
+
+Known limits:
+
+- A document committed more than 5 minutes behind a newer visible document, and made visible only after that, is
+  missed until it changes again. Firestore commits normally become visible within seconds.
+- A document removed in the Firebase console (a hard delete, which the rules deny to the app) stays on devices until
+  the local database is cleared. Deletes made in the app are soft and sync normally.
+- A document with no `updatedAt` cannot be found by the range query. The rules make `updatedAt` mandatory, so the app
+  never creates one, but a document written by hand could be missed.
+- A malformed server document is logged once and skipped, and the cursor moves past it. It is picked up again only if
+  it changes.
+- If the user edits a record again during an ambiguous push (the server committed it but the response was lost), the
+  retry may still show a conflict with the device's own earlier write. Nothing is lost: both versions are kept for the
+  user to choose.
+- A keep-local choice can produce a new conflict if the server changed after the conflict was shown. Nothing is
+  overwritten, but the user may have to resolve twice.
+- A newer edit kept by a resolution is pushed normally. If the server has changed, that edit can conflict again.
+- Resolved conflicts stay in the local conflicts table as history. There is no screen to browse them yet, and they
+  are never pruned.
 
 ## Android
 
@@ -96,7 +196,7 @@ This was not changed in this review. It changes sync behaviour, and I cannot tes
 | A6 | Low | `google-services` is on the classpath but applies only when `google-services.json` exists. The web SDK does not need it. | No change needed |
 | A7 | Medium (unverified) | Password reset sends `window.location.origin + '/login'` as the continue URL. On Android the origin is `https://localhost`, and Firebase may reject it unless `localhost` is an authorised domain. | Verify forgot-password on a device. If it fails, use a configured public URL for the continue URL. |
 | A8 | Low | Only the `INTERNET` permission is requested. | Correct as set |
-| A9 | Low | The main JavaScript chunk is 1.15 MB. | Split routes with dynamic imports before release |
+| A9 | Low | The main JavaScript chunk is 1.16 MB. | Split routes with dynamic imports before release |
 
 Capacitor's own check (`cap doctor`) passed on Node 24.
 
@@ -145,7 +245,8 @@ The procedure, including Termux on a phone, is in `RELEASE_SETUP.md` step 3.
 | `docs/RELEASE_SETUP.md` | New. Every secret by exact name, keystore creation, workflow run and troubleshooting |
 | `docs/RELEASE_READINESS.md` | New. This review. |
 
-Nothing in `src/` changed. No commit was pushed.
+Nothing in `src/` changed in that review. The later sync fix is described under S1 and is listed separately above. No
+commit was pushed.
 
 ## Checklist
 
@@ -177,7 +278,7 @@ Nothing in `src/` changed. No commit was pushed.
 **Decisions:**
 
 - [ ] Account deletion: add it before Play publication, or publish APK-only for now (B2)
-- [ ] Sync cost: approve an incremental-sync change, or accept the cost for a small test group (B1)
+- [ ] Sync cost: run `npm run test:rules` on JDK 25+, and check the read counts on the Firebase usage page after a day of use (B1)
 - [ ] Final application ID, before the first Play upload (A3)
 - [ ] Add an App Bundle build for Play (A4)
 
