@@ -109,13 +109,26 @@ export interface OutboxEntry {
 }
 
 /**
+ * A Firestore server timestamp, kept exact as whole seconds plus nanoseconds. Firestore stores microseconds,
+ * so milliseconds are too coarse: two documents written in the same millisecond must still order correctly.
+ */
+export interface ServerTime {
+  seconds: number;
+  /** 0 to 999,999,999. */
+  nanos: number;
+}
+
+/**
  * Per-collection pull position for incremental sync. Written in the same transaction as the
  * records it covers, so a crash never leaves the cursor ahead of the data.
- * cursorMs: newest server updatedAt (epoch ms) seen so far. lastSafetyMs: last lookback pass.
+ * cursor: exact updatedAt of the newest server document seen so far (absent before the first pull).
+ * cursorMs: the previous version's fractional-millisecond cursor. Read only, for rows saved before `cursor`
+ * existed; it is dropped the next time the row is written. lastSafetyMs: last lookback pass (local clock).
  */
 export interface SyncCursorRecord {
   collection: CollectionName;
-  cursorMs: number;
+  cursor?: ServerTime;
+  cursorMs?: number;
   lastSafetyMs: number;
 }
 

@@ -1,22 +1,22 @@
-import type { CollectionName } from '@/types/records';
+import type { CollectionName, ServerTime } from '@/types/records';
 import type { CloudDoc, PushInput, PushOutcome } from './pushCore';
 
 export interface RemoteDoc extends CloudDoc {
   id: string;
-  /** The server-set updatedAt in epoch milliseconds. NaN if the document has none. */
-  updatedAtMs: number;
+  /** The server-set updatedAt, exact to the nanosecond. Null if the document has none. */
+  updatedAt: ServerTime | null;
 }
 
 /**
  * Which documents a pull asks for.
  * - all: every document in the collection (first sync of a collection).
- * - after: documents updated strictly after `ms` (the normal incremental pull).
- * - atOrAfter: documents updated at or after `ms` (the lookback safety pass).
+ * - after: documents updated strictly after `at` (the normal incremental pull).
+ * - atOrAfter: documents updated at or after `at` (the lookback safety pass).
  */
 export type PullFilter =
   | { kind: 'all' }
-  | { kind: 'after'; ms: number }
-  | { kind: 'atOrAfter'; ms: number };
+  | { kind: 'after'; at: ServerTime }
+  | { kind: 'atOrAfter'; at: ServerTime };
 
 /** The cloud side of sync. Implemented by Firestore; tests use an in-memory version of the same logic. */
 export interface RemoteStore {

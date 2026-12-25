@@ -99,13 +99,16 @@ What changed:
 - `src/lib/sync/conflicts.test.ts` (new): the conflict regression tests.
 - `src/lib/sync/cursor.ts` (new): the pull query for each collection, and the two constants: `SAFETY_INTERVAL_MS`
   (10 minutes) and `SAFETY_LOOKBACK_MS` (5 minutes).
+- `src/lib/sync/serverTime.ts` (new): exact server times as seconds and nanoseconds. Comparison, shifting, reading
+  Firestore timestamps, and converting the previous version's cursor.
 - `src/lib/sync/firestoreRemote.ts`: a range query on `updatedAt` with `orderBy('updatedAt')`, read with
   `getDocsFromServer`.
 - `src/lib/sync/pushCore.ts`: a retry whose earlier attempt had already committed (the server holds the same
   content) is treated as applied, not as a conflict with the device's own write.
 - `src/lib/db/database.ts`: schema version 2 adds the `sync_cursors` table. Version 1 is unchanged, so existing
   local databases upgrade in place with no data changes.
-- `src/types/records.ts`, `src/lib/sync/remote.ts`: `SyncCursorRecord`, `PullFilter`, and `RemoteDoc.updatedAtMs`.
+- `src/types/records.ts`, `src/lib/sync/remote.ts`: `ServerTime`, `SyncCursorRecord` (exact `cursor`, plus the legacy
+  `cursorMs` read only), `PullFilter` (`at`), and `RemoteDoc.updatedAt`.
 - `src/test/memoryServer.ts`: server commit times, filtered pulls, and test hooks for late visibility and lost
   responses.
 - Tests: `src/lib/sync/incremental.test.ts` (15 tests), `src/lib/sync/conflicts.test.ts` (9 tests, conflicts) and
@@ -116,6 +119,11 @@ Design decisions:
 - **Only server `updatedAt` is used for cursors.** Device clocks are never used. Every write sets `updatedAt` with
   a server timestamp, and the rules require it to be a timestamp, so every synced document can be found by a
   range query.
+- **Exact cursors.** A cursor is kept as seconds and nanoseconds, not milliseconds. Firestore timestamps have
+  microsecond precision. A millisecond cursor can sit below the newest document's true time, so that document is
+  returned again on every poll, and it is a cost on every idle device. Rows saved by the previous version hold a
+  fractional-millisecond `cursorMs`. They are converted on first use, one whole millisecond earlier, so no document
+  is skipped. That costs one small re-read, once. The Dexie schema did not change.
 - **Safety pass.** Two documents can commit in one order and become visible in the other. A cursor that only moves
   forward would then skip the later-visible one. The 5-minute lookback covers a visibility delay up to that length.
   A test shows the normal poll missing such a document and the safety pass finding it.

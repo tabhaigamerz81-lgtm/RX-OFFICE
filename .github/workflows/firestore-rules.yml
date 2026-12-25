@@ -1,0 +1,64 @@
+# Runs the Firestore security-rules tests and the incremental-sync emulator test.
+# Everything runs against the local Firestore emulator and the demo project "demo-rx-office".
+# No Firebase credentials, service accounts or other secrets are used or needed.
+# firebase-tools 16 refuses to run on a JDK older than 25, so Java 25 is installed explicitly.
+name: Firestore rules
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Set up Java 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      # Fails the job before any test runs unless the JDK is 25. firebase-tools refuses anything older.
+      - name: Verify JDK 25
+        run: |
+          JAVA_MAJOR="$(java -version 2>&1 | sed -n 's/.*version "\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+          echo "JDK major version: ${JAVA_MAJOR}"
+          test "${JAVA_MAJOR}" = "25"
+
+      # Fails the job unless the emulator script targets a demo project, which exists only in the emulator.
+      - name: Verify demo project only
+        run: |
+          node -e "const s = require('./package.json').scripts['test:rules']; if (!/--project demo-[a-z0-9-]+/.test(s)) { console.error('test:rules must use a demo- project: ' + s); process.exit(1); }"
+          echo "test:rules: $(node -p "require('./package.json').scripts['test:rules']")"
+
+      - name: Print tool versions
+        run: |
+          node --version
+          java -version
+          npx firebase --version
+
+      - name: Install dependencies
+        run: npm ci
+
+      # tsconfig includes tests/, so this also type-checks the rules tests against the installed SDK types.
+      - name: Type check
+        run: npm run typecheck
+
+      # Starts the Firestore emulator, then runs all rules tests and the incremental-sync emulator test.
+      - name: Firestore rules and incremental sync tests
+        run: npm run test:rules

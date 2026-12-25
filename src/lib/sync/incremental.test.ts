@@ -3,9 +3,10 @@ import { RxOfficeDatabase } from '@/lib/db/database';
 import { createRecord, deleteRecord, getActiveRecord, outboxKey, updateRecord } from '@/lib/db/repository';
 import { MemoryServer } from '@/test/memoryServer';
 import { COLLECTIONS, type CollectionName, type NoteRecord } from '@/types/records';
-import { SAFETY_INTERVAL_MS } from './cursor';
+import { SAFETY_INTERVAL_MS, SAFETY_LOOKBACK_MS } from './cursor';
 import { SyncEngine } from './engine';
 import type { PullFilter, RemoteStore } from './remote';
+import { shiftServerTime } from './serverTime';
 import { useSyncStatus } from './syncStatusStore';
 
 const UID = 'user-1';
@@ -126,7 +127,8 @@ describe('incremental sync: two devices against one server', () => {
     await phone.engine.syncNow();
 
     const cursor = await phone.db.sync_cursors.get('notes');
-    expect(cursor?.cursorMs).toBeGreaterThan(0);
+    expect(cursor?.cursor).toBeDefined();
+    expect(cursor?.cursorMs).toBeUndefined();
 
     // A new engine on the same database (an app restart) must continue from the stored cursors.
     const restarted = new SyncEngine({
@@ -139,6 +141,90 @@ describe('incremental sync: two devices against one server', () => {
     phone.pulls.length = 0;
     await restarted.syncNow();
     expect(phone.pulls.every((pull) => pull.filter.kind === 'after')).toBe(true);
+  });
+
+  it('delivers two notes written in the same millisecond once, and an idle device never re-reads the newest one', async () => {
+    const laptop = device('laptop');
+    const phone = device('phone');
+    // The clock is frozen, so both notes share one millisecond. The server still gives them distinct commit times.
+    const first = await newNote(laptop.db, 'Same millisecond, first');
+    const second = await newNote(laptop.db, 'Same millisecond, second');
+    await laptop.engine.syncNow();
+    await phone.engine.syncNow();
+    expect(await getActiveRecord(phone.db, 'notes', first.id)).toBeDefined();
+    expect(await getActiveRecord(phone.db, 'notes', second.id)).toBeDefined();
+
+    // Nothing has changed since the phone's pull. Every later poll asks for documents after the cursor and gets none.
+    for (let poll = 0; poll < 3; poll += 1) {
+      phone.pulls.length = 0;
+      await phone.engine.syncNow();
+      expect(notePulls(phone.pulls)[0]).toMatchObject({ filter: { kind: 'after' }, returned: 0 });
+    }
+  });
+
+  it('delivers a note written later in the same millisecond as the last one pulled', async () => {
+    const laptop = device('laptop');
+    const phone = device('phone');
+    await newNote(laptop.db, 'Earlier');
+    await laptop.engine.syncNow();
+    await phone.engine.syncNow();
+
+    const later = await newNote(laptop.db, 'Later, same millisecond');
+    await laptop.engine.syncNow();
+    phone.pulls.length = 0;
+    await phone.engine.syncNow();
+
+    expect(notePulls(phone.pulls)[0]).toMatchObject({ filter: { kind: 'after' }, returned: 1 });
+    expect((await getActiveRecord(phone.db, 'notes', later.id))?.title).toBe('Later, same millisecond');
+  });
+
+  it('converts a cursor saved in the previous millisecond format once, and skips no document', async () => {
+    const laptop = device('laptop');
+    const phone = device('phone');
+    await newNote(laptop.db, 'Before upgrade');
+    await laptop.engine.syncNow();
+    await phone.engine.syncNow();
+
+    // Write the row the way the previous version did: fractional epoch milliseconds, and no exact cursor.
+    const row = (await phone.db.sync_cursors.get('notes'))!;
+    const exact = row.cursor!;
+    await phone.db.sync_cursors.put({
+      collection: 'notes',
+      cursorMs: exact.seconds * 1000 + exact.nanos / 1e6,
+      lastSafetyMs: row.lastSafetyMs,
+    });
+
+    const after = await newNote(laptop.db, 'After upgrade');
+    await laptop.engine.syncNow();
+    phone.pulls.length = 0;
+    await phone.engine.syncNow();
+
+    // The converted cursor starts one millisecond earlier, so the old note may be read once more. Nothing is skipped.
+    expect(notePulls(phone.pulls)[0]?.filter.kind).toBe('after');
+    expect(notePulls(phone.pulls)[0]?.returned).toBeLessThanOrEqual(2);
+    expect((await getActiveRecord(phone.db, 'notes', after.id))?.title).toBe('After upgrade');
+
+    // The row is now in the exact format, and the legacy field is gone.
+    const migrated = await phone.db.sync_cursors.get('notes');
+    expect(migrated?.cursor).toBeDefined();
+    expect(migrated?.cursorMs).toBeUndefined();
+  });
+
+  it('the safety pass looks back exactly five minutes from the exact cursor', async () => {
+    const laptop = device('laptop');
+    const phone = device('phone');
+    await newNote(laptop.db);
+    await laptop.engine.syncNow();
+    await phone.engine.syncNow();
+    const cursor = (await phone.db.sync_cursors.get('notes'))!.cursor!;
+
+    vi.setSystemTime(new Date(Date.now() + SAFETY_INTERVAL_MS));
+    phone.pulls.length = 0;
+    await phone.engine.syncNow();
+    expect(notePulls(phone.pulls)[0]?.filter).toEqual({
+      kind: 'atOrAfter',
+      at: shiftServerTime(cursor, -SAFETY_LOOKBACK_MS),
+    });
   });
 
   it('propagates a soft delete through an incremental pull without removing the record', async () => {

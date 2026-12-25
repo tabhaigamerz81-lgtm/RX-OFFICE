@@ -1,21 +1,22 @@
 import { pushInTransaction, SERVER_TIMESTAMP, type CloudDoc, type TxStore } from '@/lib/sync/pushCore';
 import type { PullFilter, RemoteDoc, RemoteStore } from '@/lib/sync/remote';
-import type { CollectionName } from '@/types/records';
+import { compareServerTime } from '@/lib/sync/serverTime';
+import type { CollectionName, ServerTime } from '@/types/records';
 
 interface StoredDoc extends CloudDoc {
   collection: CollectionName;
   id: string;
-  /** Server commit time in epoch ms. Queries filter on this, as Firestore filters on updatedAt. */
-  updatedAtMs: number;
+  /** Server commit time, exact to the microsecond like Firestore's. Queries filter on this, as Firestore filters on updatedAt. */
+  updatedAt: ServerTime;
 }
 
 const key = (collection: CollectionName, docId: string): string => `${collection}/${docId}`;
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
-function matches(ms: number, filter: PullFilter): boolean {
+function matches(at: ServerTime, filter: PullFilter): boolean {
   if (filter.kind === 'all') return true;
-  if (filter.kind === 'after') return ms > filter.ms;
-  return ms >= filter.ms;
+  const order = compareServerTime(at, filter.at);
+  return filter.kind === 'after' ? order > 0 : order >= 0;
 }
 
 /**
@@ -35,7 +36,7 @@ export class MemoryServer {
   private failuresLeft = 0;
   private failAfterCommitLeft = 0;
   private holdCommits = 0;
-  private lastCommitMs = 0;
+  private lastCommitMicros = 0;
 
   constructor(private readonly clock: () => number = () => Date.now()) {}
 
@@ -76,11 +77,11 @@ export class MemoryServer {
         const rows: RemoteDoc[] = [];
         for (const [mapKey, stored] of this.docs) {
           if (stored.collection !== collection || this.hidden.has(mapKey)) continue;
-          if (!matches(stored.updatedAtMs, filter)) continue;
+          if (!matches(stored.updatedAt, filter)) continue;
           rows.push({
             id: stored.id,
             version: stored.version,
-            updatedAtMs: stored.updatedAtMs,
+            updatedAt: { ...stored.updatedAt },
             data: clone(stored.data),
           });
         }
@@ -105,17 +106,23 @@ export class MemoryServer {
     }
   }
 
-  private nextCommitMs(): number {
-    this.lastCommitMs = Math.max(this.lastCommitMs + 1, this.clock());
-    return this.lastCommitMs;
+  /**
+   * The next commit time: strictly increasing, at microsecond resolution like Firestore. Several commits in
+   * the same millisecond get distinct microseconds, which is the case a millisecond cursor gets wrong.
+   */
+  private nextCommitTime(): ServerTime {
+    this.lastCommitMicros = Math.max(this.lastCommitMicros + 1, this.clock() * 1000);
+    const micros = this.lastCommitMicros;
+    return { seconds: Math.floor(micros / 1_000_000), nanos: (micros % 1_000_000) * 1000 };
   }
 
   private txStore(): TxStore {
     return {
       read: async (collection, docId) => this.get(collection, docId) ?? null,
       write: (collection, docId, data) => {
-        const ms = this.nextCommitMs();
-        const iso = new Date(ms).toISOString();
+        const updatedAt = this.nextCommitTime();
+        // The document body carries millisecond precision, as the app's records do.
+        const iso = new Date(updatedAt.seconds * 1000 + Math.floor(updatedAt.nanos / 1_000_000)).toISOString();
         const stored: Record<string, unknown> = {};
         for (const [field, value] of Object.entries(data)) {
           stored[field] = value === SERVER_TIMESTAMP ? iso : value;
@@ -125,7 +132,7 @@ export class MemoryServer {
           collection,
           id: docId,
           version: Number(stored.version),
-          updatedAtMs: ms,
+          updatedAt,
           data: stored,
         });
         if (this.holdCommits > 0) {

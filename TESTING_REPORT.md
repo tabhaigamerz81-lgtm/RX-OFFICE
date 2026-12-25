@@ -11,7 +11,7 @@ Every result below comes from a command run in this sandbox. Nothing is marked a
 | # | Command | Node | Result |
 | --- | --- | --- | --- |
 | 1 | `npm run typecheck` (`tsc --noEmit`, strict) | 22 | **Passed**, exit 0. Includes `tests/` and config files. |
-| 2 | `npx vitest run` (unit and component tests) | 22 | **Passed**, exit 0, three runs in a row. 10 files: 56 tests, all passing, no expected failures. Before the incremental-sync change: 8 files, 32 tests. |
+| 2 | `npx vitest run` (unit and component tests) | 22 | **Passed**, exit 0, three runs in a row. 10 files: 56 tests, all passing, no expected failures. Before the incremental-sync change: 8 files, 32 tests. Re-run after the exact-cursor change: 13 files, 82 tests, exit 0. |
 | 3 | `npm run build:emulator` (inside `test:e2e`) | 22 | **Passed**, exit 0. |
 | 4 | `npm run test:e2e` (Playwright, Auth emulator, desktop and Pixel 7) | 22 | **Passed**, exit 0. 24 of 24 (12 tests × 2 projects), 44.7 s. Re-run after the incremental-sync change: 24 of 24, 51.8 s. Re-run after the keep-server and clock fixes: 24 of 24, 49.9 s, exit 0. Re-run after the conflict fixes: 24 of 24, 50.8 s, exit 0. |
 | 5 | `npm run test:rules` (Firestore emulator) | 22 | **Failed to start**, exit 1. firebase-tools 16 requires JDK 25 or newer; the sandbox has JDK 21. The Firestore emulator jar is also uncached and its host is blocked. **The rules tests did not run.** |
@@ -42,6 +42,8 @@ The first E2E run failed 22 of 24. Two causes were real app bugs and one was a t
 Result after these fixes: 24 of 24 passed in command 4.
 
 ## What the tests cover
+
+**Exact cursors (after the precision change, 82 unit tests in total):** `src/lib/sync/serverTime.test.ts` (9 tests) covers ordering to the nanosecond, shifting across a second boundary, the epoch clamp, reading Firestore timestamps, and converting the previous version's cursor one millisecond earlier. `src/lib/sync/cursor.test.ts` (10 tests) covers the pull query passing a sub-millisecond cursor through unchanged, the exact five-minute lookback, and the cursor moving to the newest microsecond. `src/lib/sync/firestoreTimestamp.test.ts` (3 tests) covers the query bound and every microsecond within one millisecond. Four new cases in `incremental.test.ts` run the engine on microsecond-spaced commits: two notes in the same millisecond are delivered once and an idle device never re-reads the newest; a later note in the same millisecond is not skipped; a cursor saved in the old millisecond format is converted and skips nothing; the safety pass uses exactly five minutes back.
 
 **Unit and component (56 tests, after the conflict fixes):** Dexie repository (create, update, soft delete, upsert,
 coalescing outbox); sync engine on two simulated devices (offline write pushed later, concurrent-edit conflict with
@@ -108,6 +110,14 @@ Each change below was put back into `src/lib/sync` one at a time, and the unit t
 | Keep-server may overwrite a newer server version | 1 | Caught, by the immediate local-state check in the two-conflict test. The R1 test still passes, because the cursor rewind and the next pull repair the copy inside that test |
 | Queue entry dropped on version number alone, without the content check | 0 | Not caught. Defensive. No reachable flow was found where this loses data |
 | Cursor rewind removed from keep-server | 0 | Not caught. The rewind only causes re-reads, and no test isolates it |
+
+Mutation checks for the exact-cursor change (run against the 82 unit tests, each file restored and compared byte for byte):
+
+| Reintroduced bug | Failing tests | Result |
+| --- | --- | --- |
+| `nextCursor` keeps only whole milliseconds, the audited behaviour | 3 | Caught: the same-millisecond ordering test, the idle re-read test (the newest note is read again on every poll), and the incremental read-after-cursor test |
+| Firestore timestamps are truncated to milliseconds on read | 4 | Caught: the converter, the round-trip of every microsecond, the stored-timestamp read-back, and the malformed-value test |
+| Keep-server no longer rewinds the cursor | 0 | Not caught, as before. The rewind is a defensive guard: no reachable flow was found that needs it, so no test is written for it |
 
 ## Known limitations and follow-ups
 

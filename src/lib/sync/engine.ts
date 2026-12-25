@@ -4,10 +4,11 @@ import { outboxKey } from '@/lib/db/repository';
 import { logError } from '@/lib/logger';
 import { COLLECTIONS, type CollectionName, type OutboxEntry, type SyncCursorRecord } from '@/types/records';
 import { backoffDelayMs } from './backoff';
-import { nextCursorMs, planPull, SAFETY_INTERVAL_MS } from './cursor';
+import { cursorOf, nextCursor, planPull, SAFETY_INTERVAL_MS } from './cursor';
 import { fromCloudDoc } from './mapping';
 import { decidePull, type PushOutcome, sameLocalRecord } from './pushCore';
 import type { RemoteStore } from './remote';
+import { compareServerTime, SERVER_TIME_START, serverTimeFromIso, shiftServerTime } from './serverTime';
 import { useSyncStatus } from './syncStatusStore';
 
 const REMOTE_TIMEOUT_MS = 20_000;
@@ -198,13 +199,21 @@ export class SyncEngine {
     return outcome;
   }
 
-  /** Moves a collection's cursor back to just before `updatedAt`. It only ever moves backwards, so nothing is skipped. */
+  /**
+   * Moves a collection's cursor back to just before `updatedAt`. It only ever moves backwards, so nothing is skipped.
+   * The ISO time in a local record has millisecond precision and is never later than the server time it came from,
+   * so one whole millisecond earlier is always before the document.
+   */
   private async rewindCursor(collection: CollectionName, updatedAt: string): Promise<void> {
-    const cursor = await this.db.sync_cursors.get(collection);
-    if (!cursor) return; // No cursor yet: the next pull is a full read anyway.
-    const ms = Date.parse(updatedAt);
-    const rewindTo = Number.isFinite(ms) ? ms - 1 : 0;
-    if (cursor.cursorMs > rewindTo) await this.db.sync_cursors.put({ ...cursor, cursorMs: rewindTo });
+    const state = await this.db.sync_cursors.get(collection);
+    const current = cursorOf(state);
+    if (!state || !current) return; // No cursor yet: the next pull is a full read anyway.
+    const snapshotTime = serverTimeFromIso(updatedAt);
+    const rewindTo = snapshotTime ? shiftServerTime(snapshotTime, -1) : SERVER_TIME_START;
+    if (compareServerTime(current, rewindTo) > 0) {
+      // Written in the exact format. The legacy cursorMs field is dropped here.
+      await this.db.sync_cursors.put({ collection, cursor: rewindTo, lastSafetyMs: state.lastSafetyMs });
+    }
   }
 
   private readonly handleOnline = (): void => {
@@ -343,9 +352,10 @@ export class SyncEngine {
         this.remote.pullCollection(collection, planPull(state, safetyDue)),
         REMOTE_TIMEOUT_MS,
       );
+      // Written in the exact format. For a row saved by the previous version, this replaces its cursorMs.
       const cursor: SyncCursorRecord = {
         collection,
-        cursorMs: nextCursorMs(state?.cursorMs ?? 0, docs),
+        cursor: nextCursor(cursorOf(state) ?? SERVER_TIME_START, docs),
         lastSafetyMs: safetyDue ? nowMs : (state?.lastSafetyMs ?? nowMs),
       };
 

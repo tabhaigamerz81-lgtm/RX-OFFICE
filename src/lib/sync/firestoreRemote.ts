@@ -12,9 +12,15 @@ import {
   type Transaction,
 } from 'firebase/firestore';
 import { collectionPath } from '@/lib/firebase/paths';
-import type { CollectionName } from '@/types/records';
+import type { CollectionName, ServerTime } from '@/types/records';
 import { SERVER_TIMESTAMP, pushInTransaction, type TxStore, type PushInput, type PushOutcome } from './pushCore';
 import type { PullFilter, RemoteStore, RemoteDoc } from './remote';
+import { serverTimeFromTimestamp } from './serverTime';
+
+/** The Firestore Timestamp for an exact server time. Built from seconds and nanoseconds, so nothing is rounded. */
+export function toFirestoreTimestamp(at: ServerTime): Timestamp {
+  return new Timestamp(at.seconds, at.nanos);
+}
 
 /** Firestore implementation of RemoteStore. Every push runs inside a Firestore transaction. */
 export function createFirestoreRemote(db: Firestore, uid: string): RemoteStore {
@@ -45,7 +51,7 @@ export function createFirestoreRemote(db: Firestore, uid: string): RemoteStore {
           ? base
           : query(
               base,
-              where('updatedAt', filter.kind === 'after' ? '>' : '>=', Timestamp.fromMillis(filter.ms)),
+              where('updatedAt', filter.kind === 'after' ? '>' : '>=', toFirestoreTimestamp(filter.at)),
               orderBy('updatedAt'),
             );
       // Server-only read: a cached result could be incomplete, and the cursor would then skip documents.
@@ -55,7 +61,7 @@ export function createFirestoreRemote(db: Firestore, uid: string): RemoteStore {
         return {
           id: document.id,
           version: Number(data.version ?? 0),
-          updatedAtMs: timestampMs(data.updatedAt),
+          updatedAt: serverTimeFromTimestamp(data.updatedAt),
           data,
         };
       });
@@ -64,11 +70,4 @@ export function createFirestoreRemote(db: Firestore, uid: string): RemoteStore {
       return runTransaction(db, (tx) => pushInTransaction(txStore(tx), input));
     },
   };
-}
-
-/** Epoch milliseconds of a Firestore Timestamp-like value, or NaN when there is none. */
-function timestampMs(value: unknown): number {
-  const candidate = value as { toMillis?: unknown } | null | undefined;
-  if (typeof candidate?.toMillis === 'function') return (candidate.toMillis as () => number)();
-  return Number.NaN;
 }

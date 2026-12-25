@@ -1,0 +1,93 @@
+# Builds the Android Debug APK and uploads it as the downloadable artifact "RX-OFFICE-debug-apk".
+# Pipeline: npm ci -> typecheck and web build -> cap sync -> Gradle Wrapper assembleDebug -> APK artifact.
+#
+# Firebase web values are read from optional repository secrets. They are never committed and never printed.
+# Without them the APK still builds, and the app shows its "Firebase is not configured" page.
+# The debug APK is signed with the standard debug key. No release keystore is used or needed here.
+#
+# Runs only when started by hand (Actions > Android debug APK > Run workflow), so pushes do not
+# spend build minutes. Application ID stays com.rxoffice.app.
+name: Android debug APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+      VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+      VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+      VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+      VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+      VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+      VITE_USE_EMULATORS: 'false'
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      # Capacitor CLI 9 requires Node 24.
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      # Gradle 9 and Android Gradle Plugin 9 run on JDK 21. The Capacitor modules compile to Java 21.
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      # Installs the Android SDK platform that compileSdk 37 needs, plus build tools and platform tools.
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager "platform-tools" "platforms;android-37" "build-tools;37.0.0"
+
+      - name: Print tool versions
+        run: |
+          node --version
+          java -version
+          echo "ANDROID_HOME=${ANDROID_HOME}"
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Runs tsc --noEmit and vite build. Missing Firebase secrets produce the config page, not a failure.
+      - name: Typecheck and build web app
+        run: npm run build
+
+      - name: Copy web app into the Android project
+        run: npx cap sync android
+
+      - name: Build debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Rename and check the APK
+        run: |
+          APK=android/app/build/outputs/apk/debug/app-debug.apk
+          test -f "${APK}"
+          mkdir -p apk-out
+          cp "${APK}" apk-out/RX-OFFICE.apk
+          ls -l apk-out/RX-OFFICE.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: RX-OFFICE-debug-apk
+          path: apk-out/RX-OFFICE.apk
+          if-no-files-found: error
+          retention-days: 14

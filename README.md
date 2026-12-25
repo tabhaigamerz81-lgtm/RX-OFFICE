@@ -18,8 +18,9 @@ offline. Each write also goes into a persistent outbox table in the same transac
 the outbox when the device is online, and retries failures with exponential backoff (2 s base, 5 min cap, equal
 jitter).
 
-Pulls are incremental. Each collection keeps a cursor (the newest server `updatedAt` it has applied, stored in
-the `sync_cursors` table). A normal pull asks Firestore only for documents updated after that cursor. The first
+Pulls are incremental. Each collection keeps a cursor (the newest server `updatedAt` it has applied, kept exactly as
+seconds and nanoseconds in the `sync_cursors` table, because Firestore timestamps have microsecond precision). A normal
+pull asks Firestore only for documents updated after that cursor. The first
 sync of a collection reads it in full. Every 10 minutes, and after reconnecting, a safety pass re-reads a
 5-minute window behind the cursor, which catches documents that became visible after newer ones. The engine polls
 every 30 seconds only while the app is visible: when the app is hidden it sends queued edits once and stops

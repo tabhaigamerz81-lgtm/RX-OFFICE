@@ -2,8 +2,9 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { deleteApp, initializeApp, type FirebaseApp } from 'firebase/app';
 import { connectFirestoreEmulator, getFirestore, terminate, type Firestore } from 'firebase/firestore';
 import { initializeTestEnvironment, type RulesTestEnvironment } from '@firebase/rules-unit-testing';
-import { nextCursorMs } from '@/lib/sync/cursor';
+import { nextCursor } from '@/lib/sync/cursor';
 import { createFirestoreRemote } from '@/lib/sync/firestoreRemote';
+import { SERVER_TIME_START } from '@/lib/sync/serverTime';
 import type { NoteRecord } from '@/types/records';
 
 // Needs the Firestore emulator: run with `npm run test:rules`.
@@ -68,35 +69,36 @@ describe('incremental pulls against the Firestore emulator', () => {
 
     const everything = await remote.pullCollection('notes', { kind: 'all' });
     expect(everything.map((doc) => doc.id).sort()).toEqual(['n1', 'n2']);
-    expect(everything.every((doc) => Number.isFinite(doc.updatedAtMs))).toBe(true);
-    const cursor = nextCursorMs(0, everything);
+    expect(everything.every((doc) => doc.updatedAt !== null)).toBe(true);
+    // The cursor keeps the server's exact nanoseconds, so the newest document is not returned again.
+    const cursor = nextCursor(SERVER_TIME_START, everything);
 
     // Nothing has changed since the cursor, so an incremental pull returns no documents.
-    expect(await remote.pullCollection('notes', { kind: 'after', ms: cursor })).toEqual([]);
+    expect(await remote.pullCollection('notes', { kind: 'after', at: cursor })).toEqual([]);
 
     await remote.push({
       collection: 'notes',
       docId: 'n1',
       record: note(uid, 'n1', 2, { title: 'One, edited', serverVersion: 1 }),
     });
-    const edited = await remote.pullCollection('notes', { kind: 'after', ms: cursor });
+    const edited = await remote.pullCollection('notes', { kind: 'after', at: cursor });
     expect(edited.map((doc) => doc.id)).toEqual(['n1']);
     expect(edited[0]?.version).toBe(2);
 
     // A soft delete is an update that sets deletedAt, so the same incremental query returns it.
-    const cursorAfterEdit = nextCursorMs(cursor, edited);
+    const cursorAfterEdit = nextCursor(cursor, edited);
     await remote.push({
       collection: 'notes',
       docId: 'n2',
       record: note(uid, 'n2', 2, { deletedAt: WRITTEN_AT, serverVersion: 1 }),
     });
-    const deleted = await remote.pullCollection('notes', { kind: 'after', ms: cursorAfterEdit });
+    const deleted = await remote.pullCollection('notes', { kind: 'after', at: cursorAfterEdit });
     expect(deleted.map((doc) => doc.id)).toEqual(['n2']);
     expect(deleted[0]?.data.deletedAt).not.toBeNull();
 
-    // The lookback query includes documents exactly at the boundary.
-    const boundary = deleted[0]!.updatedAtMs;
-    const atBoundary = await remote.pullCollection('notes', { kind: 'atOrAfter', ms: boundary });
+    // The lookback query includes documents exactly at the boundary, down to the nanosecond.
+    const boundary = deleted[0]!.updatedAt!;
+    const atBoundary = await remote.pullCollection('notes', { kind: 'atOrAfter', at: boundary });
     expect(atBoundary.map((doc) => doc.id)).toContain('n2');
   });
 });
