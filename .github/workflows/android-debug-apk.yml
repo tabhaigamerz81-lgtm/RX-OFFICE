@@ -48,6 +48,8 @@ jobs:
       # Installs the Android SDK platform that compileSdk 37 needs, plus build tools and platform tools.
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
 
       - name: Install Android SDK packages
         run: |
